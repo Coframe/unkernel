@@ -470,6 +470,26 @@ evicts 78-706 compiled blocks per step after the first.
   of the distance to native is the cost of compiled code in such
   programs (10-12 cycles per instruction against 1.3-2 in the loops
   above), most of it entries and exits.
+- **npm by host function** (2026-12-01, the machine and Node mount of
+  Current numbers; six `npm --version` in one Debian boot, `node
+  --no-wasm-inlining --cpu-prof --cpu-prof-interval 500 js/cli.ts`). The
+  lowering's `-O2` inlines `runOps`, `lookupSlow`, the decoder and
+  `enter` into `kw_run`, so the profile of a bundle shows one function
+  (65% of busy time). A kernel lowered with `-aimfs=0 -fimfs=0
+  -ocimfs=0` added keeps them apart and runs as fast (three boots each,
+  interleaved: later runs 2.03-2.24 s against 2.09-2.29 s). Of its 14.9
+  s of busy time: `runOps` 5.79 s (39%), `kw_run` 2.06 s and `enter`
+  0.18 s (15%), compiled modules 1.87 s (12.5%), decoding 2.36 s (16%:
+  `Blocks.decode` 1.73, `lookupSlow` 0.36, `validate` 0.27), the
+  kernel, the host and V8 the rest. With the stats bundle's counts for
+  the same boot (1.81 G instructions, 47.5% compiled, 37.5 M entries,
+  132 M blocks run, 4.02 M decodes): 6.1 ns per interpreted
+  instruction, 2.2 ns per compiled one (0.36-0.45 ns in the sha and fib
+  loops above), 0.59 µs per decode. So 70% of such a run is work that
+  exists only because code is translated while it runs: at 2.2 ns for
+  every instruction and no decodes the run would take about 8.7 s
+  (1.7x), at the loops' cost and with few entries about 3.6 s (4x), of
+  which 2.5 s is the kernel and the host.
 - **V8 and modules made elsewhere** (2026-12-01, Node 24.22.3, a 3.5 MiB
   module of 2000 functions of 1.75 KiB, one case per process). `new
   WebAssembly.Module` 6.4 ms (1.8 µs/KiB); the first call of each
