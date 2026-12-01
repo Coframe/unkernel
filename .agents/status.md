@@ -165,7 +165,14 @@ Open:
    and shell: bigger regions (most remaining exits leave full ones), exits
    into self-loop modules, `run`'s entry path and region prologues, NZCV
    materialisation. Not worth revisiting: the compile threshold and heat
-   policy, the block-table size, the interpreter's dispatch.
+   policy, the block-table size, the interpreter's dispatch. Against the
+   same source as wasm the JIT's hot loops are 2.4-7x slower (23x with
+   FMADD) and level with qemu-aarch64, Node and npm start 12-45x slower
+   than native, and a
+   function-level translation of hot code would gain about 1.3x
+   (a64/performance.md, Current numbers and Where the time goes); a
+   per-file ahead-of-time translator for programs like Node is sketched
+   in its Next levers.
 2. **A64 features**: ARMv8.0-A with AES, PMULL, SHA1, SHA2, CRC32, LSE,
    SHA512 and SHA3 is in (a64/isa.md, What is implemented). Not implemented: SVE/SME, SM3
    and SM4, FP16 arithmetic, RNDR, later-architecture encodings (the

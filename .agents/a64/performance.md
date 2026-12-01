@@ -104,6 +104,14 @@ and rejected designs are in kwemu.md.
   `kernel.perf_event_paranoid` 1 or lower; no PEBS events in a container).
   Window them with `perf record -D -1 --control fifo:CTL,ACK` around the
   command.
+- **Against native and wasm**: `node test/nwu-bench.mjs [--qemu] [--tier]
+  [--liftoff]` builds the benchmark guests' sources for the host (N) and
+  for wasm32-wasi (W) with `zig cc` and the guests' flags, and times them
+  beside the aarch64 guests on `kwemu-harness-jit.wasm` (U; memory32 too
+  with `WASM_OPT=`), each run checked by its checksum line. W runs under
+  `node --no-liftoff`: a benchmark's loops run inside one call and V8 has
+  no on-stack replacement for wasm, so the default tiers time Liftoff code
+  (sha 0.62 against 0.22 s).
 
 ## Current numbers
 
@@ -127,6 +135,37 @@ the same guests, medians of 5): sieve+fib 1204 MIPS (memory32 1303), mem
 (1364). A register-only loop guest ran 1965 MIPS with lazy NZCV against
 1277 with NZCV packed after every producer. Modules average 1-1.4 KiB
 and take 0.1-0.3 ms each to compile and install.
+
+**Native, wasm and the guest** (2026-12-01, `node test/nwu-bench.mjs
+--reps 5 --qemu --tier`, a cloud VM with 4 threads of a 2.3 GHz Xeon,
+idle; Node 24.22.3, V8 13.6, zig 0.16 `cc -O3 -fno-vectorize`,
+qemu-aarch64 8.2.2; seconds, medians; N the source built for x86-64, W
+for wasm32-wasi under `--no-liftoff`, U the aarch64 guest with the JIT
+at the default threshold):
+
+| benchmark | guest Minsns | N | W | qemu-aarch64 | U, no JIT | U, memory64 | U, memory32 | W/N | U/W | U/N |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| sieve+fib | 1676 | 0.175 | 0.191 | 0.861 | 4.642 | 1.069 | 0.893 | 1.09 | 4.68 | 5.11 |
+| mem | 615 | 0.130 | 0.155 | 0.319 | 1.691 | 0.427 | 0.378 | 1.19 | 2.44 | 2.91 |
+| fib | 1202 | 0.105 | 0.075 | 0.665 | 3.246 | 0.678 | 0.539 | 0.71 | 7.23 | 5.12 |
+| fp | 1019 | 0.062 | 0.096 | 1.097 | 6.907 | 2.295 | 2.256 | 1.55 | 23.44 | 36.28 |
+| sha | 2214 | 0.145 | 0.203 | 0.789 | 6.058 | 0.891 | 0.801 | 1.40 | 3.95 | 5.54 |
+| interp | 1752 | 0.115 | 0.142 | 0.937 | 5.144 | 0.955 | 0.856 | 1.23 | 6.02 | 7.42 |
+| geometric mean | | | | | | | | 1.16 | 5.99 | 6.96 |
+
+U/W and U/N are the memory32 column's. The JIT is level with
+qemu-aarch64's user mode, which has the host's MMU (0.8-1.2x its time;
+fp 2.1x: the guest's FMADD, which wasm has no instruction for, runs as
+Dekker and Knuth sums, a64/jit.md). Real programs are much further from
+native than these loops: an aarch64 Node 24.11.1 from a 9p mount on the
+Debian image (`--mem 1024 --no-net`, stats bundle, one boot) ran `npm
+--version` in 2.99, 2.38 and 2.60 s and `node -e 0` in 0.39, 0.29 and
+0.27 s, against 0.066-0.080 s and 0.023-0.024 s for the host's x86-64
+Node 24.22.3: 30-45x and 12-17x. That boot (three `node -e 0`, three
+`npm --version`, two `npm help install`: 2.72 G instructions) had 54%
+of its instructions compiled, 71.8 M entries into compiled code (one
+per 20 compiled instructions; 27.9 M ended at an indirect branch), 5.7
+M decodes and 857 compiles (418 ms).
 
 **7-Zip LZMA** (2026-11-23, i7-10700K, UP bundle, the official static
 arm64 7-Zip 26.04 `7zzs b -mmt1 -md22` on Alpine, `--mem 1024`, 3 boots
@@ -403,6 +442,45 @@ evicts 78-706 compiled blocks per step after the first.
   instructions in tails after data-TLB misses: the direct-mapped data TLB
   aliases hot pages in some address layouts; other boots do not.
 
+- **What a function-level translator could reach on hot code**
+  (2026-12-01, the machine of Current numbers, Native, wasm and the
+  guest). `fib` of `kbench.c` translated by hand, instruction by
+  instruction, as a whole-function translator would emit it: registers
+  in locals inside the function and in the register file at each call
+  and return, `bl` as a wasm `call` with the return address checked
+  after it, the stack through the data-TLB check as mem.zig emits it, an
+  interrupt poll and a budget charge per block. `fib(38)`, medians of 5:
+  0.427 s, against 0.539 s for the JIT (memory32), 0.665 s for
+  qemu-aarch64 and 0.075 s as wasm. Without the polls and charges 0.365
+  s, without the TLB checks 0.317 s, without both 0.293 s: the rest is
+  the guest's own stack traffic and the register file at calls, which
+  wasm compiled from source does not have. So on hot code the block JIT
+  is within about 1.3x of what an exact translator can do, and the gap
+  to wasm there (4-7x) is not a matter of the unit of translation.
+  Emitting the TLB check twice (the pricing used for exits below) cost
+  2-11% (memory32, on a busy host: fib +5.8%, sha +6.7%, interp +11.4%),
+  which understates a check: V8 merges part of the copy.
+- **A lower threshold on Node** (2026-12-01, the Debian boot of Current
+  numbers, stats bundles): at 2^13 the compiled share rose from 54% to
+  75%, with 24315 compiles instead of 857 (13.1 s in the host's
+  compile, 274 MiB of modules, 15744 modules freed by the ring) and `npm
+  --version` at 7.32, 6.00 and 5.69 s against 2.99, 2.38 and 2.60 s. By
+  the per-unit costs above, all of the decoded tier's instructions at
+  the compiled cost would make such a run about 1.7x faster; the rest
+  of the distance to native is the cost of compiled code in such
+  programs (10-12 cycles per instruction against 1.3-2 in the loops
+  above), most of it entries and exits.
+- **V8 and modules made elsewhere** (2026-12-01, Node 24.22.3, a 3.5 MiB
+  module of 2000 functions of 1.75 KiB, one case per process). `new
+  WebAssembly.Module` 6.4 ms (1.8 µs/KiB); the first call of each
+  function 28 µs (16 µs/KiB, Liftoff, on the calling thread), later
+  calls 1.4 µs. A Module compiled in a worker and posted: the same 28 µs
+  per first call on the receiving thread when the worker had not called
+  the functions, 1.7 µs when it had called each once (55 ms there): the
+  compiled code comes with the Module. `v8.serialize` does not keep a
+  Module (it does not deserialize), so nothing persists across
+  processes under Node.
+
 ## Next levers (ranked, 2026-11-20)
 
 Node, Bun and Claude Code (Where the time goes), in this order:
@@ -439,6 +517,20 @@ Apk and shell rows:
 The shared-core levers (bigger regions, self-loop exits, threshold) are in
 kwemu.md, Next steps.
 
+Beyond the block JIT (2026-12-01; not built): translating a file's code
+ahead of time, a guest function per wasm function, with calls inside
+the file as wasm calls. What it could gain is in programs like Node,
+not in hot loops (Where the time goes, What a function-level translator
+could reach): no warm-up and no decodes for the file's code, and far
+fewer entries from `run` (one per 20 compiled instructions on Node
+today). The distro images are read-only and known when they are built,
+so their files could be translated then; a worker can compile such a
+module and warm its functions before the CPU's thread gets it (V8 and
+modules made elsewhere). Open: what a module entered at any function
+costs per call against a region entry, code size (a member is about 3.5
+KiB today), validity of a file's page under a mapping (the exec-TLB
+generations cover it for blocks), and engines other than V8.
+
 ## Rejected designs (A64)
 
 Do not retry without a new reason. Dates 2026-11-17/18 unless given; UP
@@ -467,3 +559,4 @@ bundle, boots interleaved.
 | Interpreter-loop work for cold code: fewer dispatch mispredicts, denser ops (2026-11-20, perf) | hot and cold code mispredict alike (Where the time goes, Per-unit costs); if every mispredict vanished, at most about 23% of `runOps`; L1/L2 misses on ops bound denser ops below 5% of `runOps` |
 | NZCV of hand-back paths through module helper functions | materialisation fell from 31% to 20% of module bytes, but regions took more members up to the buffer: module bytes unchanged, compile time +9%, time within noise |
 | Warm page members from 1/8 of the threshold instead of 1/4; closing a region after it was grown twice (2026-11-21, `test/app-bench.mjs`) | 1/8: 65.5% compiled and 5530 modules (1/4: 64.5%, 5370), but later `claude --help` runs +10.1% and +5.0% in two sessions on a busy host (load 5-9), against -1.8% at 1/4. Closing after two grows: 6407 modules against 6620, the rest unchanged (Where the time goes, Regions compiled again) |
+| Pins: one data-TLB check for a run of accesses at constant offsets from one base register in a member (the range's first and last byte against one entry, the entry's host offset kept in a local; each access still carries its own check for a range that crosses a page end), up to 3 runs at once and 512 bytes (2026-12-01, `kwemu-harness-jit.wasm` memory32, 7 interleaved runs, both orders) | within noise: fib -2.6% and -1.0% (its four stack pair accesses per call became two checks), sieve+fib -1.6% and -1.4%, sha -1.1% and -2.4%, mem, fp and interp ±1.4%; module bytes +2-14%. A check is two L1 loads and a predicted branch beside the access it guards, as with the per-site page cache (kwemu.md, Rejected designs) |
